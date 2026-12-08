@@ -1,0 +1,20 @@
+Upstream Repository: https://github.com/karaoke-studio/karaoke-studio.git
+Base Commit: d3945c6d5cdf6796e287b62f0c7c0e3a8bb6ed82
+Upstream License: GNU General Public License v3.0 (GPL-3.0)
+
+Included Patch Summary (patches/karaoke-studio.patch):
+1. krok_helper/subtitle_render/engine/export/encoder_select.py
+   - Tuned NVENC HQ VBR parameters (preset p6, tune hq, multipass qres, lookahead 32,
+     spatial/temporal AQ, maxrate 8M, bufsize 16M, High profile) to prevent bloated MKVs.
+   - Normalize "h265"/"x265" aliases to "hevc".
+2. krok_helper/subtitle_render/engine/export/parallel_schedule.py
+   - Tuned chunk target & standby-cache memory floor on >=12 GiB Windows systems so
+     Python QPainter multiprocess export uses up to 8 workers instead of throttling to 2.
+3. krok_helper/subtitle_render/engine/painter.py
+   - Circular singer avatar badge rendering below lyric lines/segments with consecutive-
+     singer deduplication (re-shown after >=4000ms instrumental breaks) and safe vertical
+     strip bounds.
+4. krok_helper/subtitle_render/engine/renderer.py
+   - Propagate singer avatar configuration into Windows multiprocessing spawn workers.
+5. krok_helper/subtitle_render/engine/render/elements/signal.py
+   - Left-side lead-in countdown dots disappear from left to right.

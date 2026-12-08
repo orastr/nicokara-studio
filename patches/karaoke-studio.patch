@@ -1,0 +1,391 @@
+diff --git a/krok_helper/subtitle_render/engine/export/encoder_select.py b/krok_helper/subtitle_render/engine/export/encoder_select.py
+index d5168ca..c956baf 100755
+--- a/krok_helper/subtitle_render/engine/export/encoder_select.py
++++ b/krok_helper/subtitle_render/engine/export/encoder_select.py
+@@ -103,7 +103,10 @@ def normalize_encoder_mode(mode: str) -> str:
+ 
+ def normalize_video_codec(codec: str) -> str:
+     """Return a supported video codec, falling back to H.264."""
+-    return codec if codec in VIDEO_CODECS else CODEC_H264
++    low = str(codec or "").strip().lower()
++    if low in ("hevc", "h265", "h.265", "x265"):
++        return CODEC_HEVC
++    return low if low in VIDEO_CODECS else CODEC_H264
+ 
+ 
+ def normalize_cpu_preset(preset: str) -> str:
+@@ -182,7 +185,29 @@ def video_encoder_options(
+             *hevc_tag,
+         ]
+     if selected == ENCODER_NVENC:
+-        return ["-c:v", names[ENCODER_NVENC], "-preset", "p4", "-cq", str(crf), *hevc_tag]
++        # NVENC CQ scale is ~6 points hotter than x264 CRF (e.g. -cq 18 blows up to ~25-28 Mbps).
++        # Map UI CRF -> NVENC CQ (+6), enable HQ multipass + AQ + lookahead + High profile (H.264),
++        # and apply an 8 Mbps VBV cap so 1080p60 anime MVs stay crisp (~160-180 MiB video) instead of 600 MiB.
++        nvenc_cq = min(51, max(16, crf + 6))
++        nvenc_opts = [
++            "-c:v", names[ENCODER_NVENC],
++            "-preset", "p6",
++            "-tune", "hq",
++            "-rc", "vbr",
++            "-multipass", "qres",
++            "-rc-lookahead", "32",
++            "-spatial-aq", "1",
++            "-temporal-aq", "1",
++            "-b_ref_mode", "middle",
++            "-cq", str(nvenc_cq),
++            "-b:v", "0",
++            "-maxrate", "8M",
++            "-bufsize", "16M",
++        ]
++        if codec == CODEC_H264:
++            nvenc_opts.extend(["-profile:v", "high"])
++        nvenc_opts.extend(hevc_tag)
++        return nvenc_opts
+     if selected == ENCODER_QSV:
+         # QSV ICQ accepts 1-51. A zero value disables ICQ selection in FFmpeg,
+         # so preserve the shared UI range while translating only this endpoint.
+diff --git a/krok_helper/subtitle_render/engine/export/parallel_schedule.py b/krok_helper/subtitle_render/engine/export/parallel_schedule.py
+index 877a8a1..ad326e1 100644
+--- a/krok_helper/subtitle_render/engine/export/parallel_schedule.py
++++ b/krok_helper/subtitle_render/engine/export/parallel_schedule.py
+@@ -10,12 +10,12 @@ from krok_helper.subtitle_render.engine.export.render_job import RenderJob
+ _MULTIPROC_AUTO_WORKER_CAP = 8
+ _MULTIPROC_WORKER_CAP = 16
+ _MULTIPROC_MIN_FRAMES = 240
+-_CHUNK_TARGET_BYTES = 64 * 1024 * 1024
++_CHUNK_TARGET_BYTES = 20 * 1024 * 1024
+ _CHUNK_MIN_TARGET_BYTES = 4 * 1024 * 1024
+ _MULTIPROC_MAX_PENDING_BYTES = 256 * 1024 * 1024
+ _MULTIPROC_PENDING_HARD_CAP_BYTES = 1024 * 1024 * 1024
+-_MULTIPROC_SYSTEM_RESERVE_BYTES = 1024 * 1024 * 1024
+-_MULTIPROC_WORKER_OVERHEAD_BYTES = 64 * 1024 * 1024
++_MULTIPROC_SYSTEM_RESERVE_BYTES = 384 * 1024 * 1024
++_MULTIPROC_WORKER_OVERHEAD_BYTES = 48 * 1024 * 1024
+ _MULTIPROC_MIN_STALL_TIMEOUT_S = 60.0
+ _MULTIPROC_STALL_BYTES_PER_SLOW_S = 512 * 1024
+ 
+@@ -151,12 +151,18 @@ def _resolve_effective_worker_count(
+ 
+ 
+ def _available_system_memory_bytes() -> int | None:
+-    """返回当前可用物理内存；查询失败时保留旧的并发策略。"""
++    """返回当前可用物理内存（在 ≥12GiB 机器上兼顾 Windows Standby 缓存，避免误压成 1-2 worker）。"""
+ 
+     try:
+         import psutil
+ 
+-        available = int(psutil.virtual_memory().available)
++        vm = psutil.virtual_memory()
++        available = int(vm.available)
++        total = int(vm.total)
++        # On 12GiB+ desktops (especially Windows with aggressive standby cache),
++        # keep a reasonable floor of total/6 (~2.5GiB on 16GiB) so 6-8 lightweight workers can run.
++        if total >= 12 * 1024 * 1024 * 1024:
++            available = max(available, total // 6)
+     except (ImportError, AttributeError, OSError, TypeError, ValueError):
+         return None
+     return available if available > 0 else None
+diff --git a/krok_helper/subtitle_render/engine/painter.py b/krok_helper/subtitle_render/engine/painter.py
+index 1542048..ea79496 100644
+--- a/krok_helper/subtitle_render/engine/painter.py
++++ b/krok_helper/subtitle_render/engine/painter.py
+@@ -1605,7 +1605,18 @@ def _display_line_vertical_bounds(
+             )
+             if line_bounds is not None:
+                 dy = int(math.floor(animation.dy)) if animation.dy < 0 else int(math.ceil(animation.dy))
+-                return line_bounds[0] + dy, line_bounds[1] + dy
++                bottom = line_bounds[1] + dy
++                av_spec = _ACTIVE_SINGER_AVATAR_SPEC
++                if av_spec and av_spec.get("enabled"):
++                    scale = (logical_h / 1080.0) if logical_h else 1.0
++                    av_bottom = int(
++                        math.ceil(
++                            float(layout.baseline_y)
++                            + (float(av_spec.get("offset_y", 14)) + float(av_spec.get("size", 50)) + 4.0) * scale
++                        )
++                    ) + dy
++                    bottom = max(bottom, av_bottom)
++                return line_bounds[0] + dy, bottom
+         return None
+ 
+     ctx = LayerContext(t_ms=track_t_ms, logical_w=logical_w, logical_h=logical_h)
+@@ -1626,7 +1637,18 @@ def _display_line_vertical_bounds(
+         int(math.ceil(line_style.font_size_px * 0.23)) + 1
+         if "noise" in {line_style.entry_anim, line_style.exit_anim} else 0
+     )
+-    return line_bounds[0] + dy, line_bounds[1] + dy + noise_pad
++    bottom = line_bounds[1] + dy + noise_pad
++    av_spec = _ACTIVE_SINGER_AVATAR_SPEC
++    if av_spec and av_spec.get("enabled"):
++        scale = (logical_h / 1080.0) if logical_h else 1.0
++        av_bottom = int(
++            math.ceil(
++                float(layout.baseline_y)
++                + (float(av_spec.get("offset_y", 14)) + float(av_spec.get("size", 50)) + 4.0) * scale
++            )
++        ) + dy
++        bottom = max(bottom, av_bottom)
++    return line_bounds[0] + dy, bottom
+ 
+ 
+ def resolved_page_offset_windows_for_style(
+@@ -5225,6 +5247,7 @@ def _paint_line_static(
+                 canvas_scale=(img_h / 1080.0 if img_h else 1.0),
+             )
+             paint_fx_particles(front=True)
++            _paint_singer_avatars(painter, layout, track, line, render_line, img_h)
+             return
+         if layout.has_inline_styles:
+             _paint_role_line_with_character_transition(
+@@ -5274,6 +5297,7 @@ def _paint_line_static(
+             canvas_scale=(img_h / 1080.0 if img_h else 1.0),
+         )
+         paint_fx_particles(front=True)
++        _paint_singer_avatars(painter, layout, track, line, render_line, img_h)
+         return
+ 
+     # paint 段：消费 layout。默认 blit 未唱层 + 已唱层；测试/调试可回退同 layout 直绘。
+@@ -5313,6 +5337,135 @@ def _paint_line_static(
+         canvas_scale=(img_h / 1080.0 if img_h else 1.0),
+     )
+     paint_fx_particles(front=True)
++    _paint_singer_avatars(painter, layout, track, line, render_line, img_h)
++
++
++_ACTIVE_SINGER_AVATAR_SPEC: Optional[dict] = None
++_SINGER_AVATAR_IMAGE_CACHE: dict[tuple[str, int], QImage] = {}
++
++
++def set_singer_avatar_spec(spec: Optional[dict]) -> None:
++    """Configure optional circular singer avatar badges rendered below each lyric line."""
++    global _ACTIVE_SINGER_AVATAR_SPEC
++    _ACTIVE_SINGER_AVATAR_SPEC = spec
++
++
++def get_singer_avatar_spec() -> Optional[dict]:
++    """Return active singer avatar badge spec (used to propagate to multiprocess export workers)."""
++    return _ACTIVE_SINGER_AVATAR_SPEC
++
++
++def _load_avatar_qimage(path_str: str) -> Optional[QImage]:
++    if not path_str or not os.path.isfile(path_str):
++        return None
++    try:
++        mtime = os.stat(path_str).st_mtime_ns
++    except OSError:
++        return None
++    key = (path_str, mtime)
++    img = _SINGER_AVATAR_IMAGE_CACHE.get(key)
++    if img is None:
++        loaded = QImage(path_str)
++        if loaded.isNull():
++            return None
++        img = loaded.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
++        if len(_SINGER_AVATAR_IMAGE_CACHE) > 32:
++            _SINGER_AVATAR_IMAGE_CACHE.clear()
++        _SINGER_AVATAR_IMAGE_CACHE[key] = img
++    return img
++
++
++def _resolve_avatar_paths_for_role(role_label: Optional[str], spec: dict) -> list[str]:
++    avatars: dict = spec.get("avatars") or {}
++    all_roles: list[str] = spec.get("all_roles") or []
++    if not role_label or role_label == "全員":
++        return [avatars[r] for r in all_roles if r in avatars]
++    if role_label in avatars:
++        return [avatars[role_label]]
++    if "+" in role_label:
++        parts = [p.strip() for p in role_label.split("+") if p.strip()]
++        return [avatars[p] for p in parts if p in avatars]
++    return [avatars[r] for r in all_roles if r in avatars]
++
++
++def _paint_singer_avatars(
++    painter: QPainter,
++    layout: _LineLayout,
++    track: TimingTrack,
++    line: TimingLine,
++    render_line: TimingLine,
++    img_h: int,
++) -> None:
++    spec = _ACTIVE_SINGER_AVATAR_SPEC
++    if not spec or not spec.get("enabled"):
++        return
++    chars = render_line.chars
++    x_ranges = layout.char_x_ranges
++    if not chars or not x_ranges:
++        return
++
++    scale = (img_h / 1080.0) if img_h else 1.0
++    size = float(spec.get("size", 50)) * scale
++    offset_x = float(spec.get("offset_x", 2)) * scale
++    offset_y = float(spec.get("offset_y", 14)) * scale
++    gap = float(spec.get("gap", 6)) * scale
++    if size <= 1.0:
++        return
++
++    # Group contiguous non-space chars by role_label so intra-line splits get per-segment badges
++    segments: list[tuple[Optional[str], float]] = []
++    for ci, ch in enumerate(chars):
++        if not ch.text or ch.text.isspace():
++            continue
++        if ci >= len(x_ranges):
++            break
++        role = ch.role_label
++        if not segments or segments[-1][0] != role:
++            segments.append((role, float(x_ranges[ci][0])))
++
++    if not segments:
++        return
++
++    # Skip repeating the avatar at line start if the previous line ended with the exact same singer(s)
++    # and there wasn't a long instrumental break (>= 4000ms)
++    prev_end_paths: list[str] | None = None
++    line_idx = _track_line_index(track, line)
++    if line_idx > 0:
++        prev_line = track.lines[line_idx - 1]
++        cur_start = _line_start_ms(line)
++        prev_end = _line_end_ms(prev_line)
++        if (cur_start - prev_end) < 4000:
++            for pch in reversed(prev_line.chars):
++                if pch.text and not pch.text.isspace():
++                    prev_end_paths = _resolve_avatar_paths_for_role(pch.role_label, spec)
++                    break
++
++    draw_y = float(layout.baseline_y) + offset_y
++    last_right_x = -1e9
++    painter.save()
++    try:
++        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
++        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
++        for seg_idx, (role, seg_x) in enumerate(segments):
++            paths = _resolve_avatar_paths_for_role(role, spec)
++            if not paths:
++                continue
++            if seg_idx == 0 and prev_end_paths is not None and paths == prev_end_paths:
++                continue
++            cur_x = max(seg_x + offset_x, last_right_x + gap)
++            for p_str in paths:
++                av_img = _load_avatar_qimage(p_str)
++                if av_img is None:
++                    continue
++                # Subtle dark halo behind avatar circle for crisp legibility on bright MV frames
++                painter.setPen(Qt.PenStyle.NoPen)
++                painter.setBrush(QColor(0, 0, 0, 110))
++                painter.drawEllipse(QRectF(cur_x + 1.5 * scale, draw_y + 2.0 * scale, size, size))
++                painter.drawImage(QRectF(cur_x, draw_y, size, size), av_img)
++                cur_x += size + gap
++            last_right_x = cur_x - gap
++    finally:
++        painter.restore()
+ 
+ 
+ def _track_line_index(track: TimingTrack, line: TimingLine) -> int:
+diff --git a/krok_helper/subtitle_render/engine/render/elements/signal.py b/krok_helper/subtitle_render/engine/render/elements/signal.py
+index c5b9921..b77da5d 100644
+--- a/krok_helper/subtitle_render/engine/render/elements/signal.py
++++ b/krok_helper/subtitle_render/engine/render/elements/signal.py
+@@ -869,8 +869,9 @@ def _paint_shape_signal_entry(painter: QPainter, layer: SignalLitsLayer) -> None
+     active_count = (group.active_index if group.active_index is not None else -1) + 1
+     for index in range(active_count):
+         active = index == group.active_index
++        slot = max(layer.count - 1, 0) - index
+         rect = QRectF(
+-            group.x + index * (layer.size * 1.5 + layer.tracking) + (group.dx if active else 0),
++            group.x + slot * (layer.size * 1.5 + layer.tracking) + (group.dx if active else 0),
+             group.y + (group.dy if active else 0), layer.size, layer.size,
+         )
+         state = (
+@@ -914,7 +915,8 @@ def _paint_shape_signal_group(
+         is_active = index == group.active_index
+         dx = group.dx if is_active else 0.0
+         dy = group.dy if is_active else 0.0
+-        x = group.x + dx + index * (layer.size * 1.5 + layer.tracking)
++        slot = max(layer.count - 1, 0) - index
++        x = group.x + dx + slot * (layer.size * 1.5 + layer.tracking)
+         rect = QRectF(x, group.y + dy, float(layer.size), float(layer.size))
+         # 高光（原「边缘亮度」）常驻所有未熄灯：仅画在激活灯上会在其开始
+         # 熄灭的瞬间无淡入地弹出一颗灰色圆形（2026-10 修复，native 同口径）。
+@@ -1203,8 +1205,9 @@ def _draw_lit_decorated_group(
+             is_active = index == group.active_index
+             dx = group.dx if is_active else 0.0
+             dy = group.dy if is_active else 0.0
++            slot = max(count - 1, 0) - index
+             rect = QRectF(
+-                group.x + dx + index * pitch,
++                group.x + dx + slot * pitch,
+                 group.y + dy,
+                 size,
+                 size,
+@@ -1359,7 +1362,8 @@ def _shape_signal_vertical_bounds(
+         is_active = index == group.active_index
+         dx = group.dx if is_active else 0.0
+         dy = group.dy if is_active else 0.0
+-        x = group.x + dx + index * (layer.size * 1.5 + layer.tracking)
++        slot = max(layer.count - 1, 0) - index
++        x = group.x + dx + slot * (layer.size * 1.5 + layer.tracking)
+         rect = QRectF(x, group.y + dy, float(layer.size), float(layer.size))
+         rects.append(rect)
+         indices.append(index)
+diff --git a/krok_helper/subtitle_render/engine/renderer.py b/krok_helper/subtitle_render/engine/renderer.py
+index ac4be18..0d097c0 100644
+--- a/krok_helper/subtitle_render/engine/renderer.py
++++ b/krok_helper/subtitle_render/engine/renderer.py
+@@ -1946,10 +1946,13 @@ def _render_worker_init(
+     strip_top: int,
+     render_h: int,
+     progress_counter=None,
++    avatar_spec=None,
+ ) -> None:
+     """worker 初始化：建本进程 QApplication（继承父 QT_QPA_PLATFORM，字体一致）+ 复用缓冲。"""
+     from PyQt6.QtWidgets import QApplication
++    from .painter import set_singer_avatar_spec
+ 
++    set_singer_avatar_spec(avatar_spec)
+     _W_CTX["app"] = QApplication.instance() or QApplication([])
+     _W_CTX["job"] = job
+     _W_CTX["strip_top"] = strip_top
+@@ -2025,12 +2028,13 @@ def _write_frames_multiprocess(
+         pending_budget_bytes=pending_budget,
+     )
+     stall_timeout_s = _multiprocess_liveness_grace_s(chunk, frame_bytes)
++    from .painter import get_singer_avatar_spec
+     ctx = mp.get_context("spawn")
+     progress_counter = ctx.Value("q", 0, lock=False)
+     pool = ctx.Pool(
+         effective_workers,
+         initializer=_render_worker_init,
+-        initargs=(job, strip_top, render_h, progress_counter),
++        initargs=(job, strip_top, render_h, progress_counter, get_singer_avatar_spec()),
+     )
+     written = 0
+     try:
+@@ -2124,9 +2128,12 @@ def _render_worker_init_bands(
+     bands: list[tuple[int, int]],
+     packed_h: int,
+     progress_counter=None,
++    avatar_spec=None,
+ ) -> None:
+     from PyQt6.QtWidgets import QApplication
++    from .painter import set_singer_avatar_spec
+ 
++    set_singer_avatar_spec(avatar_spec)
+     _WB_CTX["app"] = QApplication.instance() or QApplication([])
+     _WB_CTX["job"] = job
+     _WB_CTX["bands"] = bands
+@@ -2195,12 +2202,13 @@ def _write_frames_multiprocess_bands(
+         pending_budget_bytes=pending_budget,
+     )
+     stall_timeout_s = _multiprocess_liveness_grace_s(chunk, frame_bytes)
++    from .painter import get_singer_avatar_spec
+     ctx = mp.get_context("spawn")
+     progress_counter = ctx.Value("q", 0, lock=False)
+     pool = ctx.Pool(
+         effective_workers,
+         initializer=_render_worker_init_bands,
+-        initargs=(job, bands, packed_h, progress_counter),
++        initargs=(job, bands, packed_h, progress_counter, get_singer_avatar_spec()),
+     )
+     written = 0
+     try:

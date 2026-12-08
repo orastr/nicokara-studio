@@ -1,0 +1,48 @@
+# Credentials & secrets (NEVER commit)
+bilibili_cookies.json
+*cookies*.json
+.env
+.env.*
+
+# User song workspaces & copyrighted media
+songs/*
+!songs/.gitkeep
+assets/singers/*
+!assets/singers/.gitkeep
+*.mkv
+*.mp4
+*.mov
+*.flac
+*.wav
+*.mp3
+*.m4a
+*.webm
+
+# Upstream clone, binaries, models & virtual environments
+repo/
+ai_venv/
+ai_models/
+ai_wheels/
+app/
+bin/
+*.exe
+*.dll
+*.onnx
+*.ckpt
+*.safetensors
+*.zip
+*.7z
+
+# Frontend build & dependencies
+web_studio/frontend/node_modules/
+web_studio/frontend/dist/
+web_studio/static_dist/
+web_studio/static/
+
+# Python & OS caches
+__pycache__/
+*.py[cod]
+*.bak
+*.log
+.DS_Store
+Thumbs.db
